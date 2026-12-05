@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -162,73 +163,15 @@ func (r *ClaudeRepository) SetHTTPClient(client *http.Client) {
 
 // Correct テキストを補正（汎用）
 func (r *ClaudeRepository) Correct(text string) (*domain.AIResult, error) {
-	requestBody := map[string]interface{}{
-		"model":      r.model,
-		"max_tokens": r.maxTokens,
-		"system":     systemPromptGeneral,
-		"messages": []map[string]interface{}{
-			{
-				"role": "user",
-				"content": []map[string]string{
-					{"type": "text", "text": text},
-				},
-			},
-		},
-	}
-
-	jsonData, err := json.Marshal(requestBody)
+	reply, err := r.send(systemPromptGeneral, []map[string]any{{"type": "text", "text": text}})
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+		return nil, err
 	}
-
-	req, err := http.NewRequest("POST", r.apiEndpoint, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+	corrected := text
+	if len(reply.Content) > 0 {
+		corrected = reply.Content[0].Text
 	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", r.apiKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("API request failed: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var response struct {
-		Content []struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	correctedText := text
-	if len(response.Content) > 0 {
-		correctedText = response.Content[0].Text
-	}
-
-	return domain.NewAIResult(
-		text,
-		correctedText,
-		response.Usage.InputTokens,
-		response.Usage.OutputTokens,
-		r.model,
-	), nil
+	return domain.NewAIResult(text, corrected, reply.Usage.InputTokens, reply.Usage.OutputTokens, r.model), nil
 }
 
 // RecognizeImage 画像から直接テキストを認識（汎用）
@@ -243,112 +186,63 @@ func (r *ClaudeRepository) RecognizeReceipt(imageData []byte) (*domain.AIResult,
 
 // CategorizeReceipt レシート情報から適切なカテゴリを判定
 func (r *ClaudeRepository) CategorizeReceipt(receiptInfo string) (*domain.AIResult, error) {
-	requestBody := map[string]interface{}{
-		"model":      r.model,
-		"max_tokens": r.maxTokens,
-		"system":     systemPromptCategorize,
-		"messages": []map[string]interface{}{
-			{
-				"role": "user",
-				"content": []map[string]string{
-					{"type": "text", "text": receiptInfo},
-				},
-			},
-		},
-	}
-
-	jsonData, err := json.Marshal(requestBody)
+	reply, err := r.send(systemPromptCategorize, []map[string]any{{"type": "text", "text": receiptInfo}})
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+		return nil, err
 	}
-
-	req, err := http.NewRequest("POST", r.apiEndpoint, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", r.apiKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("API request failed: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var response struct {
-		Content []struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	categorizedText := ""
-	if len(response.Content) > 0 {
-		categorizedText = response.Content[0].Text
-	}
-
-	return domain.NewAIResult(
-		receiptInfo,
-		categorizedText,
-		response.Usage.InputTokens,
-		response.Usage.OutputTokens,
-		r.model,
-	), nil
+	return domain.NewAIResult(receiptInfo, reply.firstText(), reply.Usage.InputTokens, reply.Usage.OutputTokens, r.model), nil
 }
 
 // recognizeImageWithPrompt 画像認識の共通処理
 func (r *ClaudeRepository) recognizeImageWithPrompt(imageData []byte, systemPrompt, userPrompt string) (*domain.AIResult, error) {
-	// 画像をbase64エンコード
-	imageBase64 := base64.StdEncoding.EncodeToString(imageData)
-
 	// 画像の形式を判定（簡易版）
 	mediaType := "image/png"
 	if len(imageData) > 2 && imageData[0] == 0xFF && imageData[1] == 0xD8 {
 		mediaType = "image/jpeg"
 	}
+	reply, err := r.send(systemPrompt, []map[string]any{
+		{
+			"type": "image",
+			"source": map[string]string{
+				"type":       "base64",
+				"media_type": mediaType,
+				"data":       base64.StdEncoding.EncodeToString(imageData),
+			},
+		},
+		{"type": "text", "text": userPrompt},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return domain.NewAIResult("", reply.firstText(), reply.Usage.InputTokens, reply.Usage.OutputTokens, r.model), nil
+}
 
-	requestBody := map[string]interface{}{
+type messagesReply struct {
+	StopReason string `json:"stop_reason"`
+	Content    []struct {
+		Text string `json:"text"`
+	} `json:"content"`
+	Usage struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+}
+
+func (m *messagesReply) firstText() string {
+	if len(m.Content) == 0 {
+		return ""
+	}
+	return m.Content[0].Text
+}
+
+// send Messages APIを1往復呼ぶ。途中で切れた応答と拒否は壊れたJSONを結果として返さないようエラーにする
+func (r *ClaudeRepository) send(systemPrompt string, content []map[string]any) (*messagesReply, error) {
+	jsonData, err := json.Marshal(map[string]any{
 		"model":      r.model,
 		"max_tokens": r.maxTokens,
 		"system":     systemPrompt,
-		"messages": []map[string]interface{}{
-			{
-				"role": "user",
-				"content": []map[string]interface{}{
-					{
-						"type": "image",
-						"source": map[string]string{
-							"type":       "base64",
-							"media_type": mediaType,
-							"data":       imageBase64,
-						},
-					},
-					{
-						"type": "text",
-						"text": userPrompt,
-					},
-				},
-			},
-		},
-	}
-
-	jsonData, err := json.Marshal(requestBody)
+		"messages":   []map[string]any{{"role": "user", "content": content}},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
@@ -357,7 +251,6 @@ func (r *ClaudeRepository) recognizeImageWithPrompt(imageData []byte, systemProm
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", r.apiKey)
 	req.Header.Set("anthropic-version", "2023-06-01")
@@ -371,36 +264,20 @@ func (r *ClaudeRepository) recognizeImageWithPrompt(imageData []byte, systemProm
 	}()
 
 	if resp.StatusCode != http.StatusOK {
+		// 本文には request_id や上流のエラー詳細が入るので、利用者へ返るエラー文には載せずログに残す
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
+		slog.Error("anthropic api error", "status", resp.StatusCode, "body", string(body))
+		return nil, fmt.Errorf("API returned status %d", resp.StatusCode)
 	}
 
-	var response struct {
-		Content []struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
+	var reply messagesReply
+	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
-
-	recognizedText := ""
-	if len(response.Content) > 0 {
-		recognizedText = response.Content[0].Text
+	if reply.StopReason == "max_tokens" || reply.StopReason == "refusal" {
+		return nil, fmt.Errorf("API stopped with %s", reply.StopReason)
 	}
-
-	return domain.NewAIResult(
-		"",
-		recognizedText,
-		response.Usage.InputTokens,
-		response.Usage.OutputTokens,
-		r.model,
-	), nil
+	return &reply, nil
 }
 
 // ProviderName プロバイダー名を返す
