@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -263,8 +264,10 @@ func (r *ClaudeRepository) send(systemPrompt string, content []map[string]any) (
 	}()
 
 	if resp.StatusCode != http.StatusOK {
+		// 本文には request_id や上流のエラー詳細が入るので、利用者へ返るエラー文には載せずログに残す
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
+		slog.Error("anthropic api error", "status", resp.StatusCode, "body", string(body))
+		return nil, fmt.Errorf("API returned status %d", resp.StatusCode)
 	}
 
 	var reply messagesReply

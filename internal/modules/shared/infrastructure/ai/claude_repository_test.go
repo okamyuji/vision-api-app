@@ -132,3 +132,17 @@ func TestClaudeRepository_ReportsAPIErrors(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+// handler はこのエラー文を HTTP 応答へそのまま載せるので、上流の本文を含めてはならない
+func TestClaudeRepository_APIErrorLeavesTheUpstreamBodyOut(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"type":"error","error":{"type":"authentication_error"},"request_id":"req_probe"}`, http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	r := NewClaudeRepository(&config.AnthropicConfig{Model: "m", MaxTokens: 64})
+	r.apiEndpoint = srv.URL
+	_, err := r.Correct("x")
+	if err == nil || err.Error() != "API returned status 401" {
+		t.Fatalf("err=%v", err)
+	}
+}
